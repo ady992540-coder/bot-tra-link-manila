@@ -5,5 +5,16 @@
   "chi_gui_mot_lan": true,
   "bo_qua_nguoi_dung": [],
   "file_trang_thai": "logs/bot_tra_link_trang_thai.json",
-  "file_nhat_ky": "logs/bot_tra_link.log"
+  "file_nhat_ky": "logs/bot_tra_link.log",
+  "nhac_chua_tra_loi": {
+    "bat": true,
+    "tai_khoan_thu_hai": "xiuche_gaigoi2025",
+    "bien_moi_truong_session_thu_hai": "TELEGRAM_SESSION_2",
+    "thoi_gian_cho_giay": 120,
+    "bo_qua_tra_loi_tu_dong": true,
+    "toi_da_cuoc_moi_ngay": 20,
+    "nhac_lai_sau_giay": 1800,
+    "nguoi_nhan_bao": "doi_dien",
+    "bo_qua_nguoi_dung": []
+  }
 }
