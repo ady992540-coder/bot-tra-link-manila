@@ -1,3 +1,6 @@
 Telethon==1.46.0
 pyaes==1.6.1
 rsa==4.9.1
+google-auth==2.63.4
+google-api-python-client==2.204.0
+tzdata==2026.6
