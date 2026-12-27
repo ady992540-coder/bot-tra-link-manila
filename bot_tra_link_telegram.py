@@ -1,26 +1,33 @@
-"""Bot tự gửi link cho người mới nhắn tin vào Telegram @manila_xiuche2026.
+"""Bot tự trả lời tin nhắn riêng trên Telegram @manila_xiuche2026 và @xiuche_gaigoi2025.
 
 MỤC ĐÍCH:
-    Khi bất kì người mới nào nhắn tin riêng vào tài khoản @manila_xiuche2026
-    (SĐT +56 9 4132 4757) mà gửi một nội dung bất kì (chữ, emoji, sticker,
-    ảnh, tệp...), bot tự động gửi lại đường link:
-        https://t.me/xiuche_gaigoi_manila_05
+    Khi bất kì ai nhắn tin riêng vào một trong hai tài khoản:
+        @manila_xiuche2026   (SĐT +56 9 4132 4757)
+        @xiuche_gaigoi2025
+    mà gửi một nội dung bất kì (chữ, emoji, sticker, ảnh, tệp...), bot tự động:
+        1. Người thường       → gửi đường link https://t.me/xiuche_gaigoi_manila_05
+        2. Nhân viên (username có trong tab 'update_attendance' của Google Sheet
+           master) → gửi tin yêu cầu cập nhật @update_available_everyhour_bot
+        3. @Lu3927            → KHÔNG gửi bất kì tin nhắn nào (cấm tuyệt đối)
 
 ĐIỀU KIỆN GỬI:
     - Chỉ người đó thực sự gửi tin nhắn / biểu tượng / sticker / ảnh trước.
     - Chỉ tin nhắn riêng tư (không trả lời nhóm, kênh).
     - Không trả lời chính mình, không trả lời tài khoản bot.
-    - Mặc định mỗi người chỉ nhận link 1 lần (đổi bằng
-      "chi_gui_mot_lan": false trong bot_tra_link_config.json).
+    - Mặc định mỗi người chỉ nhận 1 lần cho mỗi loại phản hồi, và chỉ được
+      nhận lại sau 6 giờ (đổi bằng "chi_gui_mot_lan" / "giay_nhan_lai"
+      trong bot_tra_link_config.json).
+    - Danh sách "cam_tuyet_doi" + mặc định @Lu3927 không bao giờ nhận tin.
 
 CÁCH DÙNG:
     python bot_tra_link_telegram.py --check          # kiểm tra session + cấu hình
     python bot_tra_link_telegram.py --selftest       # tự kiểm tra logic (không cần mạng)
     python bot_tra_link_telegram.py --dry-run        # chạy thử, chỉ ghi nhật ký, không gửi thật
     python bot_tra_link_telegram.py                  # chạy thật, giữ máy bật để bot trả lời
-    python bot_tra_link_telegram.py --xem-da-gui     # xem danh sách người đã nhận link
-    python bot_tra_link_telegram.py --xoa-nguoi 123456  # xóa 1 người để họ nhận link lại
+    python bot_tra_link_telegram.py --xem-da-gui     # xem danh sách người đã nhận tin
+    python bot_tra_link_telegram.py --xoa-nguoi 123456  # xóa 1 người để họ nhận lại
     python bot_tra_link_telegram.py --xuat-session   # in session string để đưa lên Render
+    python bot_tra_link_telegram.py --cap-nhat-nhan-vien  # tải lại danh sách nhân viên
 
 CẤU HÌNH:
     File bot_tra_link_config.json (xem DEFAULT_CONFIG bên dưới).
@@ -34,6 +41,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -42,6 +50,7 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, RPCError
@@ -49,19 +58,43 @@ from telethon.sessions import StringSession
 
 BASE = Path(__file__).resolve().parent
 CONFIG_FILE = BASE / "bot_tra_link_config.json"
+CAM_TUYET_DOI_MAC_DINH = ["lu3927"]
+ACCOUNT_SESSION_SQLITE = {
+    "xiuche_gaigoi2025": "5327980281",
+}
+MAU_TIN_NHAN_NHAN_VIEN = (
+    "Hi {ten} 👋\n\n"
+    "Please update your availability on @update_available_everyhour_bot now:\n"
+    "1. Open @update_available_everyhour_bot and press Start.\n"
+    "2. Choose your status (Available / Not Available / Rest / Off duty).\n\n"
+    "Thank you! 🙏"
+)
 DEFAULT_CONFIG = {
     "tai_khoan": "manila_xiuche2026",
+    "tai_khoan_thu_hai": "xiuche_gaigoi2025",
     "link": "https://t.me/xiuche_gaigoi_manila_05",
     "mau_tin_nhan": "{link}",
+    "mau_tin_nhan_nhan_vien": MAU_TIN_NHAN_NHAN_VIEN,
     "chi_gui_mot_lan": True,
+    "giay_nhan_lai": 21600,
     "bo_qua_nguoi_dung": [],
+    "cam_tuyet_doi": ["@Lu3927"],
     "file_trang_thai": "logs/bot_tra_link_trang_thai.json",
     "file_nhat_ky": "logs/bot_tra_link.log",
+    "nhan_vien": {
+        "bat": True,
+        "spreadsheet_id": "103uW3heFVkI04ZztceLELQHSRqXJZhX85mkPg6oiIyA",
+        "ten_tab": "update_attendance",
+        "gid": 1448034609,
+        "cot_username": "USERNAME",
+        "cache_giay": 600,
+        "file_cache": "bot_tra_link_nhan_vien.json",
+    },
     "nhac_chua_tra_loi": {
         "bat": True,
         "tai_khoan_thu_hai": "xiuche_gaigoi2025",
         "bien_moi_truong_session_thu_hai": "TELEGRAM_SESSION_2",
-        "thoi_gian_cho_giay": 120,
+        "thoi_gian_cho_giay": 180,
         "bo_qua_tra_loi_tu_dong": True,
         "toi_da_cuoc_moi_ngay": 20,
         "nhac_lai_sau_giay": 1800,
@@ -111,25 +144,39 @@ def doc_cau_hinh_telegram(tai_khoan: str | None = None,
         data = json.loads(json_path.read_text(encoding="utf-8"))
         name = tai_khoan or (
             "manila_xiuche2026" if "manila_xiuche2026" in data else next(iter(data)))
-        if name not in data:
-            raise SystemExit(f"🔴 Không có tài khoản '{name}' trong {json_path.name}.")
-        cfg = dict(data[name])
-        if not cfg.get("session"):
-            cfg["sqlite"] = cfg.get("sqlite") or f"{name}_session"
-        return cfg
+        if name in data:
+            cfg = dict(data[name])
+            if not cfg.get("session"):
+                cfg["sqlite"] = cfg.get("sqlite") or f"{name}_session"
+            return cfg
 
     env = _doc_file_env(BASE / "telegram_api.env")
     env.update({k: v for k, v in _doc_file_env(BASE / "telegram_session.env").items()
                 if v})
     api_id = env.get("TELEGRAM_API_ID", "").strip()
     api_hash = env.get("TELEGRAM_API_HASH", "").strip()
+    name = tai_khoan or "manila_xiuche2026"
+
+    # Tài khoản CSKH phụ có session SQLite riêng trong login_sessions/.
+    sid = ACCOUNT_SESSION_SQLITE.get(name.strip().lower())
+    if sid:
+        sqlite_path = BASE / "login_sessions" / f"{sid}.session"
+        if sqlite_path.is_file():
+            if not api_id.isdigit() or not api_hash:
+                raise SystemExit("🔴 Chưa có TELEGRAM_API_ID / TELEGRAM_API_HASH "
+                                 "trong telegram_api.env.")
+            return {"api_id": int(api_id), "api_hash": api_hash,
+                    "sqlite": str(sqlite_path)}
+
     if not api_id.isdigit() or not api_hash:
         raise SystemExit("🔴 Chưa có TELEGRAM_API_ID / TELEGRAM_API_HASH "
                          "trong biến môi trường hoặc telegram_api.env.")
-    if env.get("TELEGRAM_SESSION", "").strip():
+    if env.get("TELEGRAM_SESSION", "").strip() and (
+            not tai_khoan or tai_khoan == "manila_xiuche2026"):
         return {"api_id": int(api_id), "api_hash": api_hash,
                 "session": env["TELEGRAM_SESSION"].strip()}
-    name = tai_khoan or "manila_xiuche2026"
+    if tai_khoan and tai_khoan != "manila_xiuche2026":
+        raise SystemExit(f"🔴 Không có session cho tài khoản '{tai_khoan}'.")
     return {"api_id": int(api_id), "api_hash": api_hash,
             "sqlite": str(BASE / f"{name}_session")}
 
@@ -142,6 +189,222 @@ def tao_client(cfg: dict) -> TelegramClient:
 def duong_dan_tuong_doi(value: str) -> Path:
     p = Path(value)
     return p if p.is_absolute() else BASE / p
+
+
+def chuan_hoa_username(value) -> str:
+    s = str(value or "").strip()
+    m = re.search(r"t\.me/([A-Za-z0-9_]+)", s)
+    if m:
+        s = m.group(1)
+    return s.lstrip("@").strip().lower()
+
+
+class CamGui:
+    """Danh sách tài khoản TUYỆT ĐỐI không được gửi bất kì tin nhắn nào."""
+
+    def __init__(self, ds_username=None):
+        self.usernames: set[str] = set(CAM_TUYET_DOI_MAC_DINH)
+        self.ids: set[int] = set()
+        self.da_tra_cuu_id = False
+        for x in ds_username or []:
+            u = chuan_hoa_username(x)
+            if u:
+                self.usernames.add(u)
+
+    def them_id(self, uid) -> None:
+        try:
+            n = int(uid)
+        except (TypeError, ValueError):
+            return
+        if n > 0:
+            self.ids.add(n)
+
+    def bi_cam(self, *, username=None, id=None, target=None) -> bool:
+        if username and chuan_hoa_username(username) in self.usernames:
+            return True
+        for x in (id, target):
+            if x is None or isinstance(x, bool):
+                continue
+            if isinstance(x, int) or (
+                    isinstance(x, str) and x.strip().lstrip("-").isdigit()):
+                try:
+                    if int(x) in self.ids:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+                continue
+            if isinstance(x, str):
+                t = x.strip()
+                if t.lower() in ("me", "self"):
+                    continue
+                if chuan_hoa_username(t) in self.usernames:
+                    return True
+        return False
+
+
+def tim_file_service_account() -> Path | None:
+    ung_vien = []
+    env_path = os.getenv("GOOGLE_CREDENTIALS_FILE", "").strip()
+    if env_path:
+        ung_vien.append(Path(env_path))
+    ung_vien.extend([Path("/etc/secrets/fb_sheet_sa.json"),
+                     BASE / "fb_sheet_sa.json"])
+    for p in ung_vien:
+        if p.is_file():
+            return p
+    raw = (os.getenv("GOOGLE_CREDENTIALS", "")
+           or os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "")).strip()
+    if raw:
+        dich = Path("/tmp/fb_sheet_sa_bot_tra_link.json")
+        try:
+            dich.write_text(raw, encoding="utf-8")
+            return dich
+        except OSError:
+            return None
+    return None
+
+
+class DanhSachNhanVien:
+    """Danh sách username nhân viên từ tab update_attendance (Google Sheet)."""
+
+    def __init__(self, cfg: dict, logger: logging.Logger, base: Path = BASE):
+        mac_dinh = DEFAULT_CONFIG["nhan_vien"]
+        self.bat = bool(cfg.get("bat", mac_dinh["bat"]))
+        self.spreadsheet_id = str(
+            cfg.get("spreadsheet_id") or mac_dinh["spreadsheet_id"])
+        self.ten_tab = str(cfg.get("ten_tab") or mac_dinh["ten_tab"])
+        self.gid = cfg.get("gid", mac_dinh["gid"])
+        self.cot_username = str(
+            cfg.get("cot_username") or mac_dinh["cot_username"])
+        self.cache_giay = max(30, int(cfg.get("cache_giay", mac_dinh["cache_giay"])))
+        raw_file = str(cfg.get("file_cache") or mac_dinh["file_cache"])
+        p = Path(raw_file)
+        self.file_cache = p if p.is_absolute() else base / p
+        self.logger = logger
+        self.du_lieu: dict[str, dict] = {}
+        self.luc_cap_nhat = 0.0
+        self._lock = asyncio.Lock()
+        self._nap_file_cache()
+
+    def _nap_file_cache(self) -> None:
+        if not self.file_cache.exists():
+            return
+        try:
+            raw = json.loads(self.file_cache.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        ds = raw.get("nhan_vien", raw) if isinstance(raw, dict) else {}
+        if isinstance(ds, dict):
+            self.du_lieu = {chuan_hoa_username(k): v for k, v in ds.items()
+                            if chuan_hoa_username(k)}
+
+    def _luu_file_cache(self) -> None:
+        try:
+            self.file_cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.file_cache.with_suffix(self.file_cache.suffix + ".tmp")
+            tmp.write_text(json.dumps({
+                "cap_nhat": bay_gio(),
+                "spreadsheet_id": self.spreadsheet_id,
+                "ten_tab": self.ten_tab,
+                "gid": self.gid,
+                "cot_username": self.cot_username,
+                "nhan_vien": self.du_lieu,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.file_cache)
+        except OSError as e:
+            self.logger.warning("🟡 Không lưu được cache nhân viên: %s", e)
+
+    def _tai_tu_sheet(self) -> dict[str, dict]:
+        from google.oauth2.service_account import Credentials
+        from googleapiclient.discovery import build
+
+        sa = tim_file_service_account()
+        if sa is None:
+            raise RuntimeError(
+                "Chưa có file Service Account (GOOGLE_CREDENTIALS_FILE "
+                "hoặc fb_sheet_sa.json)")
+        creds = Credentials.from_service_account_file(
+            str(sa),
+            scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+        svc = build("sheets", "v4", credentials=creds, cache_discovery=False)
+        rows = svc.spreadsheets().values().get(
+            spreadsheetId=self.spreadsheet_id,
+            range=f"'{self.ten_tab}'!A1:Z",
+        ).execute().get("values", [])
+        if not rows:
+            raise RuntimeError(f"Tab '{self.ten_tab}' rỗng")
+        header = [str(h).strip().lower() for h in rows[0]]
+        cot = 3
+        can = self.cot_username.strip().lower()
+        if can in header:
+            cot = header.index(can)
+        else:
+            for i, h in enumerate(header):
+                if can in h:
+                    cot = i
+                    break
+        ket_qua: dict[str, dict] = {}
+        for r in rows[1:]:
+            if len(r) <= cot:
+                continue
+            u = chuan_hoa_username(r[cot])
+            if not u or u in ("không có", "khong co", "-"):
+                continue
+            ma = str(r[0]).strip() if r else ""
+            ket_qua[u] = {"ma": ma, "username": u}
+        if not ket_qua:
+            raise RuntimeError(f"Tab '{self.ten_tab}' chưa có username nhân viên")
+        return ket_qua
+
+    async def lam_moi_neu_can(self, bat_buoc: bool = False) -> None:
+        if not self.bat:
+            return
+        if not bat_buoc and time.monotonic() - self.luc_cap_nhat < self.cache_giay:
+            return
+        async with self._lock:
+            if not bat_buoc and \
+                    time.monotonic() - self.luc_cap_nhat < self.cache_giay:
+                return
+            try:
+                du_lieu = await asyncio.to_thread(self._tai_tu_sheet)
+                self.du_lieu = du_lieu
+                self.luc_cap_nhat = time.monotonic()
+                self._luu_file_cache()
+                self.logger.info("🟢 Đã cập nhật danh sách nhân viên: %s người",
+                                 len(self.du_lieu))
+            except Exception as e:  # noqa: BLE001
+                cho = min(60, self.cache_giay)
+                self.luc_cap_nhat = time.monotonic() - self.cache_giay + cho
+                self.logger.warning(
+                    "🟡 Không đọc được danh sách nhân viên trên Sheet (%s); "
+                    "dùng %s người đã lưu, thử lại sau %s giây.",
+                    e, len(self.du_lieu), cho)
+
+    def la_nhan_vien(self, username) -> bool:
+        return bool(self.bat and chuan_hoa_username(username) in self.du_lieu)
+
+    def thong_tin(self, username) -> dict:
+        return self.du_lieu.get(chuan_hoa_username(username), {})
+
+
+def co_session_tai_khoan(tai_khoan: str, bien_session: str = "") -> bool:
+    if bien_session and os.getenv(bien_session, "").strip():
+        return True
+    try:
+        doc_cau_hinh_telegram(
+            tai_khoan, bien_session=bien_session or "TELEGRAM_SESSION")
+        return True
+    except SystemExit:
+        return False
+
+
+def ten_tai_khoan_thu_hai(cfg: dict) -> str:
+    nhac = cfg.get("nhac_chua_tra_loi")
+    if not isinstance(nhac, dict):
+        nhac = {}
+    return str(cfg.get("tai_khoan_thu_hai")
+               or nhac.get("tai_khoan_thu_hai")
+               or "xiuche_gaigoi2025").lstrip("@")
 
 
 def doc_cau_hinh(path: Path = CONFIG_FILE) -> dict:
@@ -235,16 +498,30 @@ class KhoTrangThai:
 
 # ----------------------------- Logic chính -----------------------------
 class BoTraLink:
-    def __init__(self, cfg: dict, logger: logging.Logger, dry_run: bool = False):
+    def __init__(self, cfg: dict, logger: logging.Logger, dry_run: bool = False,
+                 tai_khoan: str = "", nhan_vien=None, cam_gui=None, kho=None):
         self.cfg = cfg
         self.logger = logger
         self.dry_run = dry_run
+        self.tai_khoan = chuan_hoa_username(tai_khoan or cfg.get("tai_khoan") or "")
         self.link = cfg["link"]
         self.chi_gui_mot_lan = bool(cfg.get("chi_gui_mot_lan", True))
+        self.giay_nhan_lai = max(0, int(cfg.get(
+            "giay_nhan_lai", DEFAULT_CONFIG["giay_nhan_lai"])))
         self.bo_qua = {str(x).strip().lower() for x in cfg.get("bo_qua_nguoi_dung", [])
                        if str(x).strip()}
-        self.kho = KhoTrangThai(duong_dan_tuong_doi(
-            str(cfg.get("file_trang_thai") or DEFAULT_CONFIG["file_trang_thai"])))
+        self.cam_gui = cam_gui if cam_gui is not None else CamGui(
+            cfg.get("cam_tuyet_doi"))
+        if nhan_vien is None:
+            nv_cfg = dict(DEFAULT_CONFIG["nhan_vien"])
+            if isinstance(cfg.get("nhan_vien"), dict):
+                nv_cfg.update(cfg["nhan_vien"])
+            nhan_vien = DanhSachNhanVien(nv_cfg, logger)
+        self.nhan_vien = nhan_vien
+        self.kho = kho if kho is not None else KhoTrangThai(
+            duong_dan_tuong_doi(
+                str(cfg.get("file_trang_thai")
+                    or DEFAULT_CONFIG["file_trang_thai"])))
         self.me_id: int | None = None
         self.dang_xu_ly: set[str] = set()
         self.tin_tu_dong_ids: set[int] = set()
@@ -252,6 +529,44 @@ class BoTraLink:
     def tao_noi_dung(self) -> str:
         mau = str(self.cfg.get("mau_tin_nhan") or "{link}")
         return mau.replace("{link}", self.link)
+
+    def tao_noi_dung_nhan_vien(self, ten: str = "", ma: str = "",
+                               username: str = "") -> str:
+        mau = str(self.cfg.get("mau_tin_nhan_nhan_vien")
+                  or DEFAULT_CONFIG["mau_tin_nhan_nhan_vien"])
+        if not ten:
+            ten = f"KTV {ma}" if ma else "bạn"
+        return (mau.replace("{ten}", ten).replace("{ma}", ma or "")
+                .replace("{username}", username or ""))
+
+    def _khoa_luu(self, uid: str, loai: str) -> str:
+        return f"{self.tai_khoan}:{loai}:{uid}"
+
+    def _ban_ghi_da_gui(self, uid: str, loai: str):
+        info = self.kho.da_gui.get(self._khoa_luu(uid, loai))
+        if info is not None:
+            return info
+        # Tương thích dữ liệu cũ: khóa chỉ có uid, thuộc tài khoản chính.
+        if (loai == "link" and uid in self.kho.da_gui
+                and self.tai_khoan == chuan_hoa_username(
+                    self.cfg.get("tai_khoan") or "manila_xiuche2026")):
+            return self.kho.da_gui.get(uid)
+        return None
+
+    def _da_nhan_roi(self, uid: str, loai: str) -> bool:
+        info = self._ban_ghi_da_gui(uid, loai)
+        if not info:
+            return False
+        if self.giay_nhan_lai <= 0:
+            return True
+        luc = info.get("luc_gui")
+        if not isinstance(luc, (int, float)):
+            try:
+                luc = datetime.fromisoformat(
+                    str(info.get("thoi_gian") or "")).timestamp()
+            except ValueError:
+                return True
+        return (time.time() - float(luc)) < self.giay_nhan_lai
 
     async def xu_ly_tin_nhan(self, event) -> str:
         # 1) Chỉ tin nhắn riêng tư, không phải tin do chính tài khoản gửi đi.
@@ -285,6 +600,11 @@ class BoTraLink:
         if not uid:
             return "bo_qua_khong_co_id"
         username = (getattr(nguoi, "username", None) or "").strip()
+        if self.cam_gui.bi_cam(username=username, id=uid):
+            self.logger.info(
+                "⛔ Bỏ qua tin từ @%s (ID %s) — nằm trong danh sách CẤM TUYỆT ĐỐI",
+                username or "không có username", uid)
+            return "bo_qua_cam_tuyet_doi"
         ten = " ".join(x for x in (
             getattr(nguoi, "first_name", "") or "",
             getattr(nguoi, "last_name", "") or "",
@@ -296,47 +616,74 @@ class BoTraLink:
         if khoa & self.bo_qua:
             return "bo_qua_trong_danh_sach"
 
-        # 4) Mỗi người chỉ nhận 1 lần (nếu bật chi_gui_mot_lan).
-        if self.chi_gui_mot_lan and uid in self.kho.da_gui:
+        # 4) Nhân viên (username có trong tab update_attendance) → nhắc cập nhật bot.
+        if self.nhan_vien.bat:
+            await self.nhan_vien.lam_moi_neu_can()
+        la_nv = self.nhan_vien.la_nhan_vien(username)
+        loai = "nv" if la_nv else "link"
+
+        # 5) Mỗi người chỉ nhận 1 lần mỗi loại (nếu bật chi_gui_mot_lan).
+        if self.chi_gui_mot_lan and self._da_nhan_roi(uid, loai):
             return "da_gui_truoc_do"
-        if uid in self.dang_xu_ly:
+        xu_ly_key = f"{loai}:{uid}"
+        if xu_ly_key in self.dang_xu_ly:
             return "dang_xu_ly"
 
-        self.dang_xu_ly.add(uid)
+        self.dang_xu_ly.add(xu_ly_key)
         try:
-            noi_dung = self.tao_noi_dung()
+            if la_nv:
+                info_nv = self.nhan_vien.thong_tin(username)
+                noi_dung = self.tao_noi_dung_nhan_vien(
+                    ten="", ma=str(info_nv.get("ma") or ""), username=username)
+            else:
+                noi_dung = self.tao_noi_dung()
             if self.dry_run:
                 self.logger.info(
-                    "🧪 DRY-RUN sẽ gửi cho %s | %s | @%s | loại tin: %s | nội dung: %s",
+                    "🧪 DRY-RUN sẽ gửi cho %s | %s | @%s | loại phản hồi: %s | nội dung: %s",
                     uid, ten or "(không tên)", username or "-",
-                    mo_ta_loai_tin(message), noi_dung)
+                    "yêu cầu cập nhật bot" if la_nv else "link", noi_dung)
                 return "dry_run"
 
-            msg = await self._gui_kem_thu_lai(event, uid, noi_dung)
-            if msg is not None and getattr(msg, "id", None):
+            msg = await self._gui_kem_thu_lai(event, uid, noi_dung, username=username)
+            if msg is None:
+                return "bo_qua_cam_tuyet_doi"
+            if getattr(msg, "id", None):
                 self.tin_tu_dong_ids.add(msg.id)
-            self.kho.da_gui[uid] = {
+            self.kho.da_gui[self._khoa_luu(uid, loai)] = {
                 "ten": ten,
                 "username": username,
+                "tai_khoan": self.tai_khoan,
                 "thoi_gian": bay_gio(),
+                "luc_gui": time.time(),
                 "loai_tin": mo_ta_loai_tin(message),
+                "loai_phan_hoi": "nhân viên" if la_nv else "link",
             }
             self.kho.luu()
-            self.logger.info(
-                "🟢 Đã gửi link cho %s | %s | @%s | loại tin: %s",
-                uid, ten or "(không tên)", username or "-",
-                mo_ta_loai_tin(message))
+            if la_nv:
+                self.logger.info(
+                    "🟢 Đã gửi yêu cầu cập nhật @update_available_everyhour_bot "
+                    "cho nhân viên %s | %s | @%s",
+                    uid, ten or "(không tên)", username or "-")
+            else:
+                self.logger.info(
+                    "🟢 Đã gửi link cho %s | %s | @%s | loại tin: %s",
+                    uid, ten or "(không tên)", username or "-",
+                    mo_ta_loai_tin(message))
             return "da_gui"
         except FloodWaitError as e:
             self.logger.warning("⏳ Telegram yêu cầu chờ %s giây (FloodWait).", e.seconds)
             return "flood_wait"
         except (RPCError, ValueError, OSError) as e:
-            self.logger.error("🔴 Lỗi gửi link cho %s: %s", uid, e)
+            self.logger.error("🔴 Lỗi gửi tin cho %s: %s", uid, e)
             return "loi_gui"
         finally:
-            self.dang_xu_ly.discard(uid)
+            self.dang_xu_ly.discard(xu_ly_key)
 
-    async def _gui_kem_thu_lai(self, event, uid: str, noi_dung: str):
+    async def _gui_kem_thu_lai(self, event, uid: str, noi_dung: str,
+                               username: str = ""):
+        if self.cam_gui.bi_cam(username=username, id=uid):
+            self.logger.info("⛔ Chặn gửi vì người nhận thuộc danh sách CẤM TUYỆT ĐỐI")
+            return None
         try:
             return await event.respond(noi_dung, link_preview=True)
         except FloodWaitError as e:
@@ -357,6 +704,7 @@ class KhoHangDoiCuocGoi:
         self.dang_goi: dict[str, dict] = {}
         self.ket_qua: list[tuple[dict, str]] = []
         self.da_xong: deque = deque(maxlen=200)
+        self.da_huy: dict[str, str] = {}
 
     def them(self, item: dict) -> bool:
         with self._lock:
@@ -407,6 +755,43 @@ class KhoHangDoiCuocGoi:
                                      "xong_luc": bay_gio()})
             return sach
 
+    def huy_chat(self, chat_id, tai_khoan: str, ly_do: str = "") -> bool:
+        """Hủy cuộc gọi nhắc của một chat (ví dụ khách đã được trả lời)."""
+        tk = str(tai_khoan or "").lstrip("@").lower()
+        with self._lock:
+            da_huy_it = False
+            for ds in (self.cho, list(self.dang_goi.values())):
+                for x in list(ds):
+                    if x.get("chat_id") != chat_id:
+                        continue
+                    if tk and str(x.get("tai_khoan") or "").lstrip("@").lower() != tk:
+                        continue
+                    if ds is self.cho:
+                        self.cho.remove(x)
+                    else:
+                        self.dang_goi.pop(x.get("id"), None)
+                    if x.get("id"):
+                        self.da_huy[x["id"]] = ly_do or "đã hủy"
+                        if len(self.da_huy) > 500:
+                            self.da_huy.pop(next(iter(self.da_huy)))
+                    da_huy_it = True
+            return da_huy_it
+
+    def trang_thai(self, id_cuoc: str) -> dict | None:
+        """Cho biết cuộc gọi nhắc này còn cần gọi tiếp không."""
+        with self._lock:
+            if id_cuoc in self.dang_goi:
+                return {"con_can_goi": True, "ly_do": "đang gọi"}
+            for x in self.cho:
+                if x.get("id") == id_cuoc:
+                    return {"con_can_goi": True, "ly_do": "đang chờ gọi"}
+            if id_cuoc in self.da_huy:
+                return {"con_can_goi": False, "ly_do": self.da_huy[id_cuoc]}
+            for x in self.da_xong:
+                if x.get("id") == id_cuoc:
+                    return {"con_can_goi": False, "ly_do": "đã gọi xong"}
+        return None
+
     def lay_ket_qua(self) -> list[tuple[dict, str]]:
         with self._lock:
             kq = list(self.ket_qua)
@@ -424,13 +809,14 @@ class TheoDoiChuaTraLoi:
 
     def __init__(self, cfg_nhac: dict, tai_khoan: str, username: str,
                  logger: logging.Logger, kho: KhoHangDoiCuocGoi,
-                 tin_tu_dong_text: str = ""):
+                 tin_tu_dong_text: str = "", cam_gui: CamGui | None = None):
         self.cfg = cfg_nhac
         self.tai_khoan = tai_khoan.lstrip("@")
         self.username = username.lstrip("@") or self.tai_khoan
         self.logger = logger
         self.kho = kho
-        self.cho_giay = max(1, int(cfg_nhac.get("thoi_gian_cho_giay", 120)))
+        self.cam_gui = cam_gui or CamGui()
+        self.cho_giay = max(1, int(cfg_nhac.get("thoi_gian_cho_giay", 180)))
         self.bo_qua_tra_loi_tu_dong = bool(
             cfg_nhac.get("bo_qua_tra_loi_tu_dong", True))
         self.nhac_lai_sau = max(0, int(cfg_nhac.get("nhac_lai_sau_giay", 1800)))
@@ -475,6 +861,8 @@ class TheoDoiChuaTraLoi:
             return
         username = (getattr(nguoi, "username", None) or "").strip()
         uid = str(getattr(nguoi, "id", "") or "").strip()
+        if self.cam_gui.bi_cam(username=username, id=uid):
+            return
         khoa = {uid, username.lower()}
         if username:
             khoa.add(f"@{username}".lower())
@@ -527,6 +915,10 @@ class TheoDoiChuaTraLoi:
         if chat_id in self.pending:
             self.pending.pop(chat_id, None)
             self.logger.info("🟢 Đã trả lời chat %s — hủy nhắc gọi", chat_id)
+        if chat_id is not None and self.kho.huy_chat(
+                chat_id, self.username, "khách đã được trả lời"):
+            self.logger.info(
+                "🟢 Đã hủy cuộc gọi nhắc chat %s vì đã trả lời", chat_id)
 
     def _la_tin_tu_dong(self, message) -> bool:
         if not self.bo_qua_tra_loi_tu_dong:
@@ -604,6 +996,24 @@ class _NguoiGia:
         self.last_name = last_name
 
 
+class _NhanVienGia:
+    bat = True
+
+    def __init__(self, usernames):
+        self.du_lieu = {
+            chuan_hoa_username(u): {"ma": str(100 + i), "username": u}
+            for i, u in enumerate(usernames)}
+
+    async def lam_moi_neu_can(self, bat_buoc: bool = False):
+        return None
+
+    def la_nhan_vien(self, username) -> bool:
+        return chuan_hoa_username(username) in self.du_lieu
+
+    def thong_tin(self, username) -> dict:
+        return self.du_lieu.get(chuan_hoa_username(username), {})
+
+
 class _SuKienGia:
     _next_id = 1000
 
@@ -637,7 +1047,8 @@ async def chay_selftest() -> int:
     logger = logging.getLogger("bot_tra_link_selftest")
     logger.addHandler(logging.NullHandler())
     logger.propagate = False
-    bot = BoTraLink(cfg, logger, dry_run=False)
+    nhan_vien = _NhanVienGia(["gaigoi_manila_501"])
+    bot = BoTraLink(cfg, logger, dry_run=False, nhan_vien=nhan_vien)
     bot.me_id = 999
     link = cfg["link"]
 
@@ -648,9 +1059,21 @@ async def chay_selftest() -> int:
                        and sk.da_gui == [link]))
 
     sk2 = _SuKienGia(khach, text="cho hỏi giá")
-    truong_hop.append(("Cùng người đó nhắn lại thì không gửi lặp",
+    truong_hop.append(("Cùng người đó nhắn lại trong 6 giờ thì không gửi lặp",
                        await bot.xu_ly_tin_nhan(sk2) == "da_gui_truoc_do"
                        and not sk2.da_gui))
+
+    # Sau 6 giờ thì được nhận link lại
+    khoa_101 = bot._khoa_luu("101", "link")
+    bot.kho.da_gui[khoa_101]["luc_gui"] = time.time() - 21601
+    sk2b = _SuKienGia(khach, text="sau 6 tiếng nhắn lại")
+    truong_hop.append(("Quá 6 giờ nhắn lại thì được nhận link tiếp",
+                       await bot.xu_ly_tin_nhan(sk2b) == "da_gui"
+                       and sk2b.da_gui == [link]))
+    sk2c = _SuKienGia(khach, text="nhắn tiếp trong 6 giờ")
+    truong_hop.append(("Trong vòng 6 giờ nhắn thêm thì không gửi lặp",
+                       await bot.xu_ly_tin_nhan(sk2c) == "da_gui_truoc_do"
+                       and not sk2c.da_gui))
 
     sk3 = _SuKienGia(_NguoiGia(102), text="hi", is_private=False)
     truong_hop.append(("Tin trong nhóm thì bỏ qua",
@@ -687,14 +1110,53 @@ async def chay_selftest() -> int:
                        await bot.xu_ly_tin_nhan(sk9) == "da_gui"
                        and sk9.da_gui == [link]))
 
+    # --- Nhân viên nhận tin yêu cầu cập nhật bot ---
+    nv = _NguoiGia(108, username="gaigoi_manila_501")
+    sk_nv = _SuKienGia(nv, text="xin chào")
+    truong_hop.append(("Nhân viên nhận yêu cầu cập nhật @update_available_everyhour_bot",
+                       await bot.xu_ly_tin_nhan(sk_nv) == "da_gui"
+                       and len(sk_nv.da_gui) == 1
+                       and "@update_available_everyhour_bot" in sk_nv.da_gui[0]
+                       and link not in sk_nv.da_gui[0]))
+
+    # --- Cấm tuyệt đối @Lu3927 ---
+    for i, uname in enumerate(["Lu3927", "lu3927", "@LU3927"]):
+        sk_cam = _SuKienGia(_NguoiGia(200 + i, username=uname), text="hello")
+        truong_hop.append((f"Cấm gửi cho @{uname.lstrip('@')} (không phản hồi)",
+                           await bot.xu_ly_tin_nhan(sk_cam)
+                           == "bo_qua_cam_tuyet_doi"
+                           and not sk_cam.da_gui))
+    bot.cam_gui.them_id(250)
+    sk_cam_id = _SuKienGia(_NguoiGia(250, username="doiten_cam"), text="hi")
+    truong_hop.append(("Cấm gửi theo Telegram ID đã biết của @Lu3927",
+                       await bot.xu_ly_tin_nhan(sk_cam_id)
+                       == "bo_qua_cam_tuyet_doi"
+                       and not sk_cam_id.da_gui))
+    truong_hop.append(("Chặn đích gửi @Lu3927 ở hàm kiểm tra",
+                       bot.cam_gui.bi_cam(target="@Lu3927") is True
+                       and bot.cam_gui.bi_cam(target="khachmoi") is False))
+
+    # --- Tài khoản thứ hai cũng phản hồi, trạng thái riêng từng tài khoản ---
+    bot2 = BoTraLink(cfg, logger, dry_run=False, tai_khoan="xiuche_gaigoi2025",
+                     nhan_vien=nhan_vien, cam_gui=bot.cam_gui, kho=bot.kho)
+    bot2.me_id = 998
+    sk2a = _SuKienGia(khach, text="nhắn lại bên tài khoản 2")
+    truong_hop.append(("Tài khoản thứ hai vẫn trả lời khách đã nhận link bên tài khoản 1",
+                       await bot2.xu_ly_tin_nhan(sk2a) == "da_gui"
+                       and sk2a.da_gui == [link]))
+
     # --- Kiểm tra theo dõi khách chưa trả lời ---
     kho = KhoHangDoiCuocGoi(logger)
     cfg_nhac = dict(DEFAULT_CONFIG["nhac_chua_tra_loi"])
     cfg_nhac["thoi_gian_cho_giay"] = 1
     mon = TheoDoiChuaTraLoi(cfg_nhac, "manila_xiuche2026",
                             "manila_xiuche2026", logger, kho,
-                            tin_tu_dong_text=link)
+                            tin_tu_dong_text=link, cam_gui=bot.cam_gui)
     mon.me_id = 999
+    await mon.xu_ly_tin_den_async(
+        _SuKienGia(_NguoiGia(299, username="Lu3927"), text="aloo"))
+    truong_hop.append(("@Lu3927 không vào hàng chờ nhắc/trả lời",
+                       not mon.pending))
 
     kh2 = _NguoiGia(201, username="khach2", first_name="An")
     await mon.xu_ly_tin_den_async(_SuKienGia(kh2, text="còn phòng không"))
@@ -718,9 +1180,25 @@ async def chay_selftest() -> int:
     truong_hop.append(("Quá thời gian chưa trả lời thì vào hàng chờ gọi",
                        bool(item) and item.get("chat_id") == 202))
     if item:
+        truong_hop.append(("Đang gọi thì server báo còn cần gọi",
+                           kho.trang_thai(item["id"]).get("con_can_goi") is True))
         kho.nhan_ket_qua(item["id"], "da_goi")
     truong_hop.append(("Nhận kết quả cuộc gọi từ điện thoại",
                        len(kho.lay_ket_qua()) == 1))
+
+    # Khách trả lời trong lúc điện thoại đang gọi thì hủy cuộc gọi nhắc
+    kh4 = _NguoiGia(203, username="khach4")
+    await mon.xu_ly_tin_den_async(_SuKienGia(kh4, text="còn không"))
+    mon.pending[203]["hen_kiem_tra"] = time.monotonic() - 1
+    await mon.kiem_tra_den_han()
+    item2 = kho.lay()
+    truong_hop.append(("Khách 203 vào hàng chờ gọi",
+                       bool(item2) and item2.get("chat_id") == 203))
+    mon.xu_ly_tin_gui(_SuKienGia(_NguoiGia(999), text="Dạ còn", out=True,
+                                 chat_id=203))
+    truong_hop.append(("Khách đã được trả lời thì báo ngừng gọi",
+                       bool(item2) and kho.trang_thai(item2["id"]).get("con_can_goi")
+                       is False))
 
     ok = 0
     for ten_kt, dat in truong_hop:
@@ -747,8 +1225,24 @@ async def lenh_kiem_tra(cfg: dict, logger: logging.Logger) -> int:
         print(f"🔵 SĐT      : +{me.phone}" if me.phone else "🔵 SĐT      : (ẩn)")
         print(f"🟤 Link tự gửi: {bot.link}")
         print(f"🟤 Nội dung   : {bot.tao_noi_dung()}")
+        print(f"🟤 Tin nhân viên: {bot.tao_noi_dung_nhan_vien(ma='501')[:80]}…")
         print(f"🟤 Chỉ gửi 1 lần/người: {'có' if bot.chi_gui_mot_lan else 'không'}")
-        print(f"🟤 Đã gửi cho : {len(bot.kho.da_gui)} người")
+        if bot.chi_gui_mot_lan and bot.giay_nhan_lai > 0:
+            print(f"🟤 Nhận lại sau: {bot.giay_nhan_lai} giây "
+                  f"({bot.giay_nhan_lai / 3600:.2f} giờ)")
+        elif bot.chi_gui_mot_lan:
+            print("🟤 Nhận lại sau: không bao giờ (1 lần duy nhất)")
+        print(f"🟤 Đã gửi cho : {len(bot.kho.da_gui)} lượt")
+        print(f"🟤 Nhân viên từ Sheet '{bot.nhan_vien.ten_tab}' "
+              f"(gid {bot.nhan_vien.gid}): {len(bot.nhan_vien.du_lieu)} người | "
+              f"bật: {'có' if bot.nhan_vien.bat else 'không'}")
+        print("⛔ Cấm tuyệt đối: "
+              + ", ".join("@" + u for u in sorted(bot.cam_gui.usernames)))
+        second_name = ten_tai_khoan_thu_hai(cfg)
+        if co_session_tai_khoan(second_name, "TELEGRAM_SESSION_2"):
+            print(f"🟢 Có session cho tài khoản thứ hai: @{second_name}")
+        else:
+            print(f"🟡 Chưa có session cho tài khoản thứ hai: @{second_name}")
         return 0
     except (RPCError, OSError) as e:
         print(f"🔴 Lỗi kết nối Telegram: {e}")
@@ -782,26 +1276,42 @@ async def lenh_xuat_session(cfg: dict) -> int:
 def lenh_xem_da_gui(cfg: dict) -> int:
     bot = BoTraLink(cfg, logging.getLogger("bot_tra_link"))
     if not bot.kho.da_gui:
-        print("🟡 Chưa gửi link cho ai.")
+        print("🟡 Chưa gửi tin cho ai.")
         return 0
-    print(f"🟢 Đã gửi link cho {len(bot.kho.da_gui)} người:")
-    for uid, info in sorted(bot.kho.da_gui.items(),
-                            key=lambda x: str(x[1].get("thoi_gian", ""))):
-        print(f"  🔵 {uid} | {info.get('ten') or '(không tên)'} | "
+    print(f"🟢 Đã gửi tin cho {len(bot.kho.da_gui)} lượt:")
+    for khoa, info in sorted(bot.kho.da_gui.items(),
+                             key=lambda x: str(x[1].get("thoi_gian", ""))):
+        print(f"  🔵 {khoa} | {info.get('ten') or '(không tên)'} | "
               f"@{info.get('username') or '-'} | {info.get('thoi_gian')} | "
-              f"{info.get('loai_tin')}")
+              f"{info.get('loai_tin')} | "
+              f"{info.get('loai_phan_hoi') or 'link'}")
     return 0
 
 
 def lenh_xoa_nguoi(cfg: dict, uid: str) -> int:
     bot = BoTraLink(cfg, logging.getLogger("bot_tra_link"))
     uid = str(uid).strip()
-    if uid not in bot.kho.da_gui:
+    can_xoa = [k for k in bot.kho.da_gui
+               if k == uid or k.endswith(f":{uid}")]
+    if not can_xoa:
         print(f"🟡 Không có {uid} trong danh sách đã gửi.")
         return 1
-    bot.kho.da_gui.pop(uid)
+    for k in can_xoa:
+        bot.kho.da_gui.pop(k, None)
     bot.kho.luu()
-    print(f"🟢 Đã xóa {uid}; lần sau người này nhắn tin sẽ nhận link lại.")
+    print(f"🟢 Đã xóa {uid} ({len(can_xoa)} mục); "
+          "lần sau người này nhắn tin sẽ nhận lại.")
+    return 0
+
+
+async def lenh_cap_nhat_nhan_vien(cfg: dict, logger: logging.Logger) -> int:
+    nv_cfg = dict(DEFAULT_CONFIG["nhan_vien"])
+    if isinstance(cfg.get("nhan_vien"), dict):
+        nv_cfg.update(cfg["nhan_vien"])
+    nv = DanhSachNhanVien(nv_cfg, logger)
+    await nv.lam_moi_neu_can(bat_buoc=True)
+    print(f"🟢 Danh sách nhân viên: {len(nv.du_lieu)} người")
+    print(f"🟤 Tab: '{nv.ten_tab}' (gid {nv.gid}) | file: {nv.file_cache}")
     return 0
 
 
@@ -833,8 +1343,14 @@ def khoi_dong_health_server(bot: BoTraLink, cfg: dict,
                 data = {
                     "ok": True,
                     "tai_khoan": cfg.get("tai_khoan"),
+                    "tai_khoan_tra_link": [
+                        cfg.get("tai_khoan") or "manila_xiuche2026",
+                        cfg.get("tai_khoan_thu_hai") or "xiuche_gaigoi2025",
+                    ],
                     "link": bot.link,
                     "da_gui": len(bot.kho.da_gui),
+                    "nhan_vien": len(bot.nhan_vien.du_lieu),
+                    "cam_tuyet_doi": sorted(bot.cam_gui.usernames),
                 }
                 if kho is not None:
                     data["hang_cho_goi"] = kho.thong_ke()
@@ -853,6 +1369,24 @@ def khoi_dong_health_server(bot: BoTraLink, cfg: dict,
                     self.end_headers()
                     return
                 self._tra_json(200, item)
+                return
+            if path == "/api/call/status":
+                if not api_token:
+                    self._tra_json(503, {"ok": False, "loi": "Chưa cấu hình CALL_API_TOKEN"})
+                    return
+                if not self._du_quyen():
+                    self._tra_json(401, {"ok": False, "loi": "Sai token"})
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                id_cuoc = (qs.get("id") or [""])[0].strip()
+                if not id_cuoc or kho is None:
+                    self._tra_json(400, {"ok": False, "loi": "Thiếu id"})
+                    return
+                st = kho.trang_thai(id_cuoc)
+                if st is None:
+                    self._tra_json(404, {"ok": False, "loi": "Không thấy cuộc gọi"})
+                    return
+                self._tra_json(200, {"ok": True, "id": id_cuoc, **st})
                 return
             self._tra_json(404, {"ok": False, "loi": "Không tìm thấy"})
 
@@ -905,7 +1439,8 @@ def _tim_monitor(monitors: dict, tai_khoan: str):
 
 
 async def gui_bao_co_khach(kho: KhoHangDoiCuocGoi, monitors: dict,
-                           logger: logging.Logger) -> None:
+                           logger: logging.Logger,
+                           cam_gui: CamGui | None = None) -> None:
     for item, trang_thai in kho.lay_ket_qua():
         tk = str(item.get("tai_khoan") or "").lstrip("@")
         mon = _tim_monitor(monitors, tk)
@@ -919,6 +1454,10 @@ async def gui_bao_co_khach(kho: KhoHangDoiCuocGoi, monitors: dict,
             target = khac[0] if khac else "me"
         else:
             target = nguoi_nhan
+        if cam_gui is not None and cam_gui.bi_cam(target=target):
+            logger.info("⛔ Không gửi tin báo tới %s (danh sách CẤM TUYỆT ĐỐI)",
+                        target)
+            continue
         ten_khach = item.get("ten_khach") or "(không tên)"
         uname = item.get("username_khach") or ""
         text = (
@@ -937,12 +1476,13 @@ async def gui_bao_co_khach(kho: KhoHangDoiCuocGoi, monitors: dict,
 
 
 async def vong_hang_cho(kho: KhoHangDoiCuocGoi, monitors: dict,
-                        logger: logging.Logger) -> None:
+                        logger: logging.Logger,
+                        cam_gui: CamGui | None = None) -> None:
     while True:
         try:
             for mon in monitors.values():
                 await mon.kiem_tra_den_han()
-            await gui_bao_co_khach(kho, monitors, logger)
+            await gui_bao_co_khach(kho, monitors, logger, cam_gui)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -951,7 +1491,7 @@ async def vong_hang_cho(kho: KhoHangDoiCuocGoi, monitors: dict,
 
 
 async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
-                      dry_run: bool) -> None:
+                      dry_run: bool, cam_gui: CamGui | None = None) -> None:
     while True:
         try:
             cfg_tg = lay_cfg()
@@ -982,6 +1522,10 @@ async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
         async def _gui_tin(event):
             try:
                 if monitor is not None:
+                    mid = getattr(event.message, "id", None)
+                    if (bot is not None and mid
+                            and mid in bot.tin_tu_dong_ids):
+                        monitor.tin_tu_dong_ids.add(mid)
                     monitor.xu_ly_tin_gui(event)
             except Exception:  # noqa: BLE001
                 logger.exception("🔴 Lỗi khi xử lý tin gửi @%s", ten_hien_thi)
@@ -1001,10 +1545,20 @@ async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
                 monitor.me_id = me.id
                 if me.username:
                     monitor.username = me.username
+            if cam_gui is not None and not cam_gui.da_tra_cuu_id:
+                cam_gui.da_tra_cuu_id = True
+                for uname in list(cam_gui.usernames):
+                    try:
+                        ent = await client.get_entity(uname)
+                        cam_gui.them_id(getattr(ent, "id", None))
+                    except Exception:  # noqa: BLE001
+                        pass
+            phan_theo_doi = (f"link: {bot.link} | " if bot is not None else
+                             (f"theo dõi trả lời {monitor.cho_giay} giây | "
+                              if monitor is not None else ""))
             logger.info(
                 "🟢 Bot đang chạy cho @%s (ID %s) | %s%s",
-                me.username or ten_hien_thi, me.id,
-                f"link: {bot.link} | " if bot is not None else "theo dõi trả lời 2 phút | ",
+                me.username or ten_hien_thi, me.id, phan_theo_doi,
                 "CHẾ ĐỘ DRY-RUN" if dry_run else "")
             await client.run_until_disconnected()
             logger.warning("🟡 Mất kết nối @%s, thử kết nối lại sau 5 giây...",
@@ -1027,7 +1581,19 @@ async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
 
 
 async def lenh_chay(cfg: dict, logger: logging.Logger, dry_run: bool) -> int:
-    bot = BoTraLink(cfg, logger, dry_run=dry_run)
+    cam_gui = CamGui(cfg.get("cam_tuyet_doi"))
+    nv_cfg = dict(DEFAULT_CONFIG["nhan_vien"])
+    if isinstance(cfg.get("nhan_vien"), dict):
+        nv_cfg.update(cfg["nhan_vien"])
+    nhan_vien = DanhSachNhanVien(nv_cfg, logger)
+    if nhan_vien.bat:
+        await nhan_vien.lam_moi_neu_can(bat_buoc=True)
+
+    kho_trang_thai = KhoTrangThai(duong_dan_tuong_doi(
+        str(cfg.get("file_trang_thai") or DEFAULT_CONFIG["file_trang_thai"])))
+    main_name = str(cfg.get("tai_khoan") or "manila_xiuche2026").lstrip("@")
+    bot = BoTraLink(cfg, logger, dry_run=dry_run, tai_khoan=main_name,
+                    nhan_vien=nhan_vien, cam_gui=cam_gui, kho=kho_trang_thai)
     nhac_cfg = dict(DEFAULT_CONFIG["nhac_chua_tra_loi"])
     if isinstance(cfg.get("nhac_chua_tra_loi"), dict):
         nhac_cfg.update(cfg["nhac_chua_tra_loi"])
@@ -1039,43 +1605,50 @@ async def lenh_chay(cfg: dict, logger: logging.Logger, dry_run: bool) -> int:
 
     monitors: dict = {}
     tasks = []
-    main_name = str(cfg.get("tai_khoan") or "manila_xiuche2026").lstrip("@")
     main_monitor = None
     if nhac_cfg.get("bat", True):
         main_monitor = TheoDoiChuaTraLoi(
             nhac_cfg, main_name, main_name, logger, kho,
-            tin_tu_dong_text=bot.tao_noi_dung())
+            tin_tu_dong_text=bot.tao_noi_dung(), cam_gui=cam_gui)
         monitors[main_name.lower()] = main_monitor
     tasks.append(asyncio.create_task(vong_ket_noi(
         main_name, lambda: doc_cau_hinh_telegram(cfg.get("tai_khoan")),
-        bot, main_monitor, logger, dry_run)))
+        bot, main_monitor, logger, dry_run, cam_gui)))
 
-    if nhac_cfg.get("bat", True):
-        second_name = str(nhac_cfg.get("tai_khoan_thu_hai")
-                          or "xiuche_gaigoi2025").lstrip("@")
-        bien = str(nhac_cfg.get("bien_moi_truong_session_thu_hai")
-                   or "TELEGRAM_SESSION_2")
-        if os.getenv(bien, "").strip():
+    # Tài khoản thứ hai: cũng trả lời tin nhắn như tài khoản chính.
+    second_name = str(cfg.get("tai_khoan_thu_hai")
+                      or nhac_cfg.get("tai_khoan_thu_hai")
+                      or "xiuche_gaigoi2025").lstrip("@")
+    bien = str(nhac_cfg.get("bien_moi_truong_session_thu_hai")
+               or "TELEGRAM_SESSION_2")
+    if co_session_tai_khoan(second_name, bien):
+        second_bot = BoTraLink(cfg, logger, dry_run=dry_run,
+                               tai_khoan=second_name, nhan_vien=nhan_vien,
+                               cam_gui=cam_gui, kho=kho_trang_thai)
+        second_monitor = None
+        if nhac_cfg.get("bat", True):
             second_monitor = TheoDoiChuaTraLoi(
-                nhac_cfg, second_name, second_name, logger, kho)
+                nhac_cfg, second_name, second_name, logger, kho,
+                tin_tu_dong_text=second_bot.tao_noi_dung(), cam_gui=cam_gui)
             monitors[second_name.lower()] = second_monitor
-            tasks.append(asyncio.create_task(vong_ket_noi(
-                second_name,
-                lambda: doc_cau_hinh_telegram(second_name, bien_session=bien),
-                None, second_monitor, logger, dry_run)))
-            logger.info("🟢 Sẽ theo dõi thêm @%s từ biến %s", second_name, bien)
-        else:
-            logger.warning("🟡 Chưa có biến %s — chưa theo dõi @%s",
-                           bien, second_name)
+        tasks.append(asyncio.create_task(vong_ket_noi(
+            second_name,
+            lambda: doc_cau_hinh_telegram(second_name, bien_session=bien),
+            second_bot, second_monitor, logger, dry_run, cam_gui)))
+        logger.info("🟢 Sẽ trả lời trên cả @%s (tài khoản thứ hai)", second_name)
+    else:
+        logger.warning("🟡 Chưa có session cho @%s — chưa trả lời trên tài khoản này",
+                       second_name)
 
-    tasks.append(asyncio.create_task(vong_hang_cho(kho, monitors, logger)))
+    tasks.append(asyncio.create_task(vong_hang_cho(kho, monitors, logger, cam_gui)))
     await asyncio.gather(*tasks)
 
 
 # ----------------------------- Main -----------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Tự gửi link Telegram cho người mới nhắn tin @manila_xiuche2026")
+        description="Bot trả lời tin nhắn Telegram @manila_xiuche2026 và "
+                    "@xiuche_gaigoi2025 (link / nhân viên / cấm @Lu3927)")
     parser.add_argument("--config", default=str(CONFIG_FILE),
                         help="Đường dẫn file cấu hình JSON")
     parser.add_argument("--check", action="store_true",
@@ -1090,6 +1663,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Xóa ID người khỏi danh sách đã gửi để nhận link lại")
     parser.add_argument("--xuat-session", action="store_true",
                         help="In session string để đưa lên server/Render")
+    parser.add_argument("--cap-nhat-nhan-vien", action="store_true",
+                        help="Tải lại danh sách nhân viên từ Google Sheet")
     return parser
 
 
@@ -1110,6 +1685,8 @@ def main() -> int:
         return asyncio.run(lenh_kiem_tra(cfg, logger))
     if args.xuat_session:
         return asyncio.run(lenh_xuat_session(cfg))
+    if args.cap_nhat_nhan_vien:
+        return asyncio.run(lenh_cap_nhat_nhan_vien(cfg, logger))
     return asyncio.run(lenh_chay(cfg, logger, args.dry_run))
 
 
