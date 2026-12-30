@@ -47,7 +47,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -55,6 +55,7 @@ from urllib.parse import parse_qs, urlparse
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, RPCError
 from telethon.sessions import StringSession
+from telethon.tl.types import User
 
 BASE = Path(__file__).resolve().parent
 CONFIG_FILE = BASE / "bot_tra_link_config.json"
@@ -1325,36 +1326,50 @@ def khoi_dong_health_server(bot: BoTraLink, cfg: dict,
     class Handler(BaseHTTPRequestHandler):
         server_version = "BotTraLink/2.0"
 
-        def _tra_json(self, code: int, data: dict):
+        def _tra_json(self, code: int, data: dict, head: bool = False):
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not head:
+                self.wfile.write(body)
 
         def _du_quyen(self) -> bool:
             return bool(api_token) and \
                 self.headers.get("X-Api-Token", "").strip() == api_token
 
+        def _du_lieu_health(self) -> dict:
+            data = {
+                "ok": True,
+                "tai_khoan": cfg.get("tai_khoan"),
+                "tai_khoan_tra_link": [
+                    cfg.get("tai_khoan") or "manila_xiuche2026",
+                    cfg.get("tai_khoan_thu_hai") or "xiuche_gaigoi2025",
+                ],
+                "link": bot.link,
+                "da_gui": len(bot.kho.da_gui),
+                "nhan_vien": len(bot.nhan_vien.du_lieu),
+                "cam_tuyet_doi": sorted(bot.cam_gui.usernames),
+            }
+            if kho is not None:
+                data["hang_cho_goi"] = kho.thong_ke()
+            return data
+
+        def do_HEAD(self):  # noqa: N802
+            # UptimeRobot (và nhiều dịch vụ uptime) kiểm tra bằng HEAD.
+            # Thiếu do_HEAD thì BaseHTTPRequestHandler trả 501 → monitor luôn DOWN
+            # → Render free không được giữ thức, bot ngủ, tin nhắn không được trả lời.
+            path = self.path.split("?")[0]
+            if path in ("/", "/health"):
+                self._tra_json(200, self._du_lieu_health(), head=True)
+                return
+            self._tra_json(404, {"ok": False, "loi": "Không tìm thấy"}, head=True)
+
         def do_GET(self):  # noqa: N802
             path = self.path.split("?")[0]
             if path in ("/", "/health"):
-                data = {
-                    "ok": True,
-                    "tai_khoan": cfg.get("tai_khoan"),
-                    "tai_khoan_tra_link": [
-                        cfg.get("tai_khoan") or "manila_xiuche2026",
-                        cfg.get("tai_khoan_thu_hai") or "xiuche_gaigoi2025",
-                    ],
-                    "link": bot.link,
-                    "da_gui": len(bot.kho.da_gui),
-                    "nhan_vien": len(bot.nhan_vien.du_lieu),
-                    "cam_tuyet_doi": sorted(bot.cam_gui.usernames),
-                }
-                if kho is not None:
-                    data["hang_cho_goi"] = kho.thong_ke()
-                self._tra_json(200, data)
+                self._tra_json(200, self._du_lieu_health())
                 return
             if path == "/api/call/pending":
                 if not api_token:
@@ -1490,6 +1505,67 @@ async def vong_hang_cho(kho: KhoHangDoiCuocGoi, monitors: dict,
         await asyncio.sleep(2)
 
 
+class SuKienTinNhanDaCo:
+    """Giả lập sự kiện Telethon cho tin nhắn đã đến lúc bot ngủ (dùng để trả lời bù)."""
+
+    def __init__(self, client, entity, message):
+        self.client = client
+        self.entity = entity
+        self.message = message
+        self.is_private = True
+        self.out = False
+
+    async def get_sender(self):
+        return self.entity
+
+    async def respond(self, noi_dung, **kwargs):
+        return await self.client.send_message(self.entity, noi_dung, **kwargs)
+
+
+async def tra_loi_bu_tin_nhan_luot_lo(client, bot, logger,
+                                       trong_gio: int = 24) -> int:
+    """Trả lời bù tin nhắn riêng còn chưa đọc (đến lúc bot ngủ / mất kết nối)."""
+    if bot is None:
+        return 0
+    gioi_han = datetime.now(timezone.utc) - timedelta(hours=trong_gio)
+    da_gui = 0
+    try:
+        async for dialog in client.iter_dialogs(limit=80):
+            entity = dialog.entity
+            if not isinstance(entity, User) or getattr(entity, "is_self", False):
+                continue
+            if int(getattr(dialog, "unread_count", 0) or 0) <= 0:
+                continue
+            try:
+                tin = await client.get_messages(entity, limit=1)
+            except Exception:  # noqa: BLE001
+                continue
+            if not tin:
+                continue
+            message = tin[0]
+            if getattr(message, "out", False):
+                continue
+            ngay = getattr(message, "date", None)
+            if ngay is not None and ngay < gioi_han:
+                continue
+            ket_qua = await bot.xu_ly_tin_nhan(
+                SuKienTinNhanDaCo(client, entity, message))
+            if ket_qua == "da_gui":
+                da_gui += 1
+                logger.info(
+                    "🟢 Trả lời bù tin nhắn lỡ của %s | @%s | tin lúc %s",
+                    getattr(entity, "first_name", "") or "",
+                    getattr(entity, "username", None) or "-",
+                    ngay.strftime("%d/%m/%Y %H:%M") if ngay else "?")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.warning("🟡 Lỗi khi trả lời bù tin nhắn lỡ: %s", e)
+    if da_gui:
+        logger.info("🟢 Đã trả lời bù %d tin nhắn riêng chưa đọc", da_gui)
+    return da_gui
+
+
 async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
                       dry_run: bool, cam_gui: CamGui | None = None) -> None:
     while True:
@@ -1560,6 +1636,8 @@ async def vong_ket_noi(ten_hien_thi: str, lay_cfg, bot, monitor, logger,
                 "🟢 Bot đang chạy cho @%s (ID %s) | %s%s",
                 me.username or ten_hien_thi, me.id, phan_theo_doi,
                 "CHẾ ĐỘ DRY-RUN" if dry_run else "")
+            if bot is not None:
+                await tra_loi_bu_tin_nhan_luot_lo(client, bot, logger)
             await client.run_until_disconnected()
             logger.warning("🟡 Mất kết nối @%s, thử kết nối lại sau 5 giây...",
                            me.username or ten_hien_thi)
