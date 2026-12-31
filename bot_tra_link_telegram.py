@@ -828,6 +828,9 @@ class TheoDoiChuaTraLoi:
                        for x in (cfg_nhac.get("bo_qua_nguoi_dung") or [])
                        if str(x).strip()}
         self.bo_qua.update({self.tai_khoan.lower(), self.username.lower()})
+        tk_thu_hai = str(cfg_nhac.get("tai_khoan_thu_hai") or "").lstrip("@").lower()
+        if tk_thu_hai:
+            self.bo_qua.update({tk_thu_hai, f"@{tk_thu_hai}"})
         self.pending: dict = {}
         self.da_nhac: dict = {}
         self.dem_nhac_ngay: dict = {}
