@@ -920,6 +920,10 @@ class TheoDoiChuaTraLoi:
                 chat_id, self.username, "khách đã được trả lời"):
             self.logger.info(
                 "🟢 Đã hủy cuộc gọi nhắc chat %s vì đã trả lời", chat_id)
+        # Trả lời xong thì xóa mốc chờ 30 phút của chat này:
+        # khách nhắn tin mới chưa trả lời sẽ được nhắc gọi lại ngay.
+        if chat_id is not None:
+            self.da_nhac.pop(chat_id, None)
 
     def _la_tin_tu_dong(self, message) -> bool:
         if not self.bo_qua_tra_loi_tu_dong:
