@@ -725,6 +725,13 @@ class KhoHangDoiCuocGoi:
             self.cho.append(item)
             return True
 
+    def lay_tat_ca_dang_cho(self) -> list[dict]:
+        """Danh sách khách đang chờ gọi + đang gọi (để nhắn tin liệt kê)."""
+        with self._lock:
+            items = list(self.cho) + list(self.dang_goi.values())
+            return [{k: v for k, v in x.items() if not k.startswith("_")}
+                    for x in items]
+
     def lay(self) -> dict | None:
         with self._lock:
             now = time.time()
@@ -1497,13 +1504,55 @@ async def gui_bao_co_khach(kho: KhoHangDoiCuocGoi, monitors: dict,
             logger.warning("🟡 Chưa gửi được tin báo Telegram: %s", e)
 
 
+async def gui_bao_dang_cho(kho: KhoHangDoiCuocGoi, monitors: dict,
+                          logger: logging.Logger,
+                          cam_gui: CamGui | None,
+                          da_bao: set) -> None:
+    """Nhắn ngay khách nào chưa trả lời để chủ tài khoản trả lời và dừng gọi."""
+    for item in kho.lay_tat_ca_dang_cho():
+        id_cuoc = str(item.get("id") or "")
+        if not id_cuoc or id_cuoc in da_bao:
+            continue
+        da_bao.add(id_cuoc)
+        tk = str(item.get("tai_khoan") or "").lstrip("@")
+        mon = _tim_monitor(monitors, tk)
+        if mon is None or mon.client is None:
+            continue
+        nguoi_nhan = str(mon.cfg.get("nguoi_nhan_bao") or "doi_dien").strip()
+        if nguoi_nhan == "doi_dien":
+            khac = [m.username for m in monitors.values()
+                    if m.username.lower() != tk.lower()]
+            target = khac[0] if khac else "me"
+        else:
+            target = nguoi_nhan
+        if cam_gui is not None and cam_gui.bi_cam(target=target):
+            continue
+        uname = item.get("username_khach") or ""
+        text = (
+            "🔔 Có khách chưa trả lời — đang gọi đánh thức\n"
+            f"Tài khoản: @{tk}\n"
+            f"Khách: {item.get('ten_khach') or '(không tên)'}"
+            + (f" (@{uname})" if uname else "") + "\n"
+            f"Nội dung: {(item.get('noi_dung') or '')[:200]}\n"
+            f"Trả lời ngay: {item.get('chat_link') or ''}\n"
+            "Trả lời xong thì cuộc gọi sẽ tự dừng."
+        )
+        try:
+            await mon.client.send_message(target, text)
+            logger.info("🟢 Đã nhắn khách chưa trả lời (@%s → @%s)", tk, target)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🟡 Chưa gửi được tin khách chưa trả lời: %s", e)
+
+
 async def vong_hang_cho(kho: KhoHangDoiCuocGoi, monitors: dict,
                         logger: logging.Logger,
                         cam_gui: CamGui | None = None) -> None:
+    da_bao: set = set()
     while True:
         try:
             for mon in monitors.values():
                 await mon.kiem_tra_den_han()
+            await gui_bao_dang_cho(kho, monitors, logger, cam_gui, da_bao)
             await gui_bao_co_khach(kho, monitors, logger, cam_gui)
         except asyncio.CancelledError:
             raise
