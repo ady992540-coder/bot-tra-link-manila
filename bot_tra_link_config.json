@@ -7,7 +7,9 @@
   "chi_gui_mot_lan": true,
   "giay_nhan_lai": 21600,
   "bo_qua_nguoi_dung": [],
-  "cam_tuyet_doi": ["@Lu3927"],
+  "cam_tuyet_doi": [
+    "@Lu3927"
+  ],
   "file_trang_thai": "logs/bot_tra_link_trang_thai.json",
   "file_nhat_ky": "logs/bot_tra_link.log",
   "nhan_vien": {
@@ -26,8 +28,13 @@
     "thoi_gian_cho_giay": 180,
     "bo_qua_tra_loi_tu_dong": true,
     "toi_da_cuoc_moi_ngay": 20,
-    "nhac_lai_sau_giay": 1800,
+    "nhac_lai_sau_giay": 0,
     "nguoi_nhan_bao": "doi_dien",
-    "bo_qua_nguoi_dung": []
+    "bo_qua_nguoi_dung": [
+      "manila_xiuche2026",
+      "@manila_xiuche2026",
+      "xiuche_gaigoi2025",
+      "@xiuche_gaigoi2025"
+    ]
   }
 }
